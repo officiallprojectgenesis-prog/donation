@@ -3,6 +3,8 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const mysql = require('mysql2/promise');
+const { ImapFlow } = require('imapflow');
+const { simpleParser } = require('mailparser');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -63,6 +65,84 @@ function calculateRewards(type, amountGEL) {
   throw new Error('Invalid type');
 }
 
+async function tryConfirmFromText(text) {
+  const codeMatch = text.match(/PG-\d{4}/i);
+  const amountMatch = text.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:GEL|ლ|₾)/i);
+  if (!codeMatch || !amountMatch) return false;
+
+  const code = codeMatch[0].toUpperCase();
+  const paidAmount = parseFloat(amountMatch[1].replace(',', '.'));
+
+  const [result] = await pool.execute(
+    `UPDATE donations
+     SET status = 'paid'
+     WHERE order_id = ? AND status = 'unpaid' AND amount_gel <= ?
+     LIMIT 1`,
+    [code, paidAmount]
+  );
+
+  if (result.affectedRows > 0) {
+    console.log('✅ Auto-confirmed bank payment:', { code, paidAmount });
+    return true;
+  }
+  return false;
+}
+
+// ============================================
+// GMAIL IMAP AUTO-READER (24/7)
+// ============================================
+let isCheckingGmail = false;
+const ALLOWED_BANK_DOMAINS = (process.env.BANK_SENDER_DOMAINS || 'bog.ge,tbcbank.ge')
+  .split(',')
+  .map(d => d.trim().toLowerCase())
+  .filter(Boolean);
+
+async function checkGmailPayments() {
+  if (isCheckingGmail) return;
+  if (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD) return;
+
+  isCheckingGmail = true;
+  const client = new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: {
+      user: process.env.GMAIL_USER,
+      pass: process.env.GMAIL_APP_PASSWORD
+    },
+    logger: false
+  });
+
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const uids = await client.search({ seen: false });
+      if (uids.length > 0) {
+        for await (const msg of client.fetch(uids, { source: true, uid: true })) {
+          const parsed = await simpleParser(msg.source);
+          const fromAddr = (parsed.from?.value?.[0]?.address || '').toLowerCase();
+          const isTrustedBank = ALLOWED_BANK_DOMAINS.some(domain => fromAddr.endsWith(`@${domain}`) || fromAddr.endsWith(`.${domain}`));
+
+          if (isTrustedBank) {
+            const content = `${parsed.subject || ''}\n${parsed.text || ''}`;
+            await tryConfirmFromText(content);
+          }
+
+          await client.messageFlagsAdd({ uid: msg.uid }, ['\\Seen'], { uid: true });
+        }
+      }
+    } finally {
+      lock.release();
+    }
+    await client.logout();
+  } catch (err) {
+    console.error('⚠️ Gmail check error:', err.message);
+  } finally {
+    isCheckingGmail = false;
+  }
+}
+
 // ============================================
 // DB INIT — Create donations table
 // ============================================
@@ -83,7 +163,6 @@ async function ensureDonationsTable() {
         processed_at TIMESTAMP NULL DEFAULT NULL
       )
     `);
-
     console.log('✅ donations table ready');
   } catch (err) {
     console.error('❌ donations table error:', err);
@@ -182,39 +261,15 @@ app.get('/api/order-status', async (req, res) => {
   }
 });
 
-// ── Bank SMS/Email Webhook (ავტომატური დადასტურება) ───────────
+// ── Optional Webhook (SMS/External) ───────────────────────────
 app.post('/api/bank-webhook', async (req, res) => {
   try {
     const secret = req.headers['x-webhook-secret'];
     if (!process.env.BANK_WEBHOOK_SECRET || secret !== process.env.BANK_WEBHOOK_SECRET) {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
-
-    const text = String(req.body.text || '');
-    const codeMatch = text.match(/PG-\d{4}/i);
-    const amountMatch = text.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:GEL|ლ|₾)/i);
-
-    if (!codeMatch || !amountMatch) {
-      return res.json({ success: true, ignored: true });
-    }
-
-    const code = codeMatch[0].toUpperCase();
-    const paidAmount = parseFloat(amountMatch[1].replace(',', '.'));
-
-    const [result] = await pool.execute(
-      `UPDATE donations
-       SET status = 'paid'
-       WHERE order_id = ? AND status = 'unpaid' AND amount_gel <= ?
-       LIMIT 1`,
-      [code, paidAmount]
-    );
-
-    if (result.affectedRows === 0) {
-      return res.json({ success: true, matched: false });
-    }
-
-    console.log('✅ Auto-confirmed bank payment:', { code, paidAmount });
-    res.json({ success: true, matched: true });
+    const matched = await tryConfirmFromText(String(req.body.text || ''));
+    res.json({ success: true, matched });
   } catch (err) {
     console.error('Bank webhook error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
@@ -347,9 +402,15 @@ app.post('/api/mta/mark-done', async (req, res) => {
 // ============================================
 app.listen(PORT, () => {
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('✅ MTA Donation Server (Bank Auto)');
+  console.log('✅ MTA Donation Server (Gmail Auto)');
   console.log(`📡 Port: ${PORT}`);
   console.log(`💰 1 GEL = ${COIN_RATE} Coin | ${MONEY_RATE.toLocaleString()} Money`);
   console.log(`📦 Allowed: ${ALLOWED_AMOUNTS.join(', ')} GEL`);
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+
+  if (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD) {
+    console.log('📧 Gmail IMAP auto-reader active (every 15s)');
+    checkGmailPayments();
+    setInterval(checkGmailPayments, 15000);
+  }
 });
