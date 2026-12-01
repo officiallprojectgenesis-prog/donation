@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const mysql = require('mysql2/promise');
 
 const app = express();
@@ -44,7 +45,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-webhook-secret']
 }));
 
 app.use(express.json());
@@ -123,8 +124,7 @@ app.post('/api/check-aid', async (req, res) => {
   }
 });
 
-// ── Register UNPAID donation (before Keepz redirect) ──────────
-// status='unpaid' — MTA არ ამუშავებს სანამ ადმინი არ დაადასტურებს
+// ── Register UNPAID donation & return unique PG-XXXX code ─────
 app.post('/api/register-pending', async (req, res) => {
   try {
     const { aid, type, amountGEL } = req.body;
@@ -145,17 +145,78 @@ app.post('/api/register-pending', async (req, res) => {
       return res.status(404).json({ success: false, error: 'AID not found' });
 
     const rewards = calculateRewards(type, gelAmount);
+    const code = `PG-${crypto.randomInt(1000, 9999)}`;
 
     await pool.execute(
       `INSERT INTO donations (aid, type, amount_gel, coins_reward, money_reward, order_id, processed, status)
        VALUES (?, ?, ?, ?, ?, ?, FALSE, 'unpaid')`,
-      [aidNumber, type, gelAmount, rewards.coins, rewards.money, `KEEPZ-${Date.now()}`]
+      [aidNumber, type, gelAmount, rewards.coins, rewards.money, code]
     );
 
-    console.log('📝 Unpaid registered:', { aid: aidNumber, username: accounts[0].username, type, gelAmount });
-    res.json({ success: true, rewards });
+    console.log('📝 Unpaid registered:', { aid: aidNumber, username: accounts[0].username, type, gelAmount, code });
+    res.json({ success: true, code, rewards });
   } catch (err) {
     console.error('Register pending error:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// ── Frontend: check order status ──────────────────────────────
+app.get('/api/order-status', async (req, res) => {
+  try {
+    const code = String(req.query.code || '').trim().toUpperCase();
+    if (!/^PG-\d{4}$/.test(code))
+      return res.status(400).json({ status: 'invalid' });
+
+    const [rows] = await pool.execute(
+      'SELECT status FROM donations WHERE order_id = ? ORDER BY id DESC LIMIT 1',
+      [code]
+    );
+    if (rows.length === 0)
+      return res.status(404).json({ status: 'not_found' });
+
+    res.json({ status: rows[0].status });
+  } catch (err) {
+    console.error('Order status error:', err);
+    res.status(500).json({ status: 'error' });
+  }
+});
+
+// ── Bank SMS/Email Webhook (ავტომატური დადასტურება) ───────────
+app.post('/api/bank-webhook', async (req, res) => {
+  try {
+    const secret = req.headers['x-webhook-secret'];
+    if (!process.env.BANK_WEBHOOK_SECRET || secret !== process.env.BANK_WEBHOOK_SECRET) {
+      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    }
+
+    const text = String(req.body.text || '');
+    const codeMatch = text.match(/PG-\d{4}/i);
+    const amountMatch = text.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:GEL|ლ|₾)/i);
+
+    if (!codeMatch || !amountMatch) {
+      return res.json({ success: true, ignored: true });
+    }
+
+    const code = codeMatch[0].toUpperCase();
+    const paidAmount = parseFloat(amountMatch[1].replace(',', '.'));
+
+    const [result] = await pool.execute(
+      `UPDATE donations
+       SET status = 'paid'
+       WHERE order_id = ? AND status = 'unpaid' AND amount_gel <= ?
+       LIMIT 1`,
+      [code, paidAmount]
+    );
+
+    if (result.affectedRows === 0) {
+      return res.json({ success: true, matched: false });
+    }
+
+    console.log('✅ Auto-confirmed bank payment:', { code, paidAmount });
+    res.json({ success: true, matched: true });
+  } catch (err) {
+    console.error('Bank webhook error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
@@ -286,7 +347,7 @@ app.post('/api/mta/mark-done', async (req, res) => {
 // ============================================
 app.listen(PORT, () => {
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('✅ MTA Donation Server (Keepz)');
+  console.log('✅ MTA Donation Server (Bank Auto)');
   console.log(`📡 Port: ${PORT}`);
   console.log(`💰 1 GEL = ${COIN_RATE} Coin | ${MONEY_RATE.toLocaleString()} Money`);
   console.log(`📦 Allowed: ${ALLOWED_AMOUNTS.join(', ')} GEL`);
