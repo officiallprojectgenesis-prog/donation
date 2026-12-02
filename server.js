@@ -5,11 +5,74 @@ const crypto = require('crypto');
 const mysql = require('mysql2/promise');
 
 const app = express();
+app.set('trust proxy', 1); // Render proxy-სთვის რეალური IP-ის ამოსაცნობად
 const PORT = process.env.PORT || 3001;
 
-const COIN_RATE    = parseFloat(process.env.COIN_RATE)  || 1;
-const MONEY_RATE   = parseFloat(process.env.MONEY_RATE) || 1_000_000;
-const ALLOWED_AMOUNTS = [5, 10, 20, 50, 100];
+const COIN_RATE  = parseFloat(process.env.COIN_RATE)  || 1;
+const MONEY_RATE = parseFloat(process.env.MONEY_RATE) || 1_000_000;
+
+// ============================================
+// SECURITY HELPERS (Timing-Safe + Rate Limiter)
+// ============================================
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createRateLimiter(maxRequests, windowMs) {
+  const hits = new Map();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits.entries()) {
+      if (now > entry.resetAt) hits.delete(key);
+    }
+  }, Math.min(windowMs, 60_000)).unref();
+
+  return (req, res, next) => {
+    const ip = req.ip || 'unknown';
+    const now = Date.now();
+    let entry = hits.get(ip);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(ip, entry);
+    }
+    entry.count += 1;
+    if (entry.count > maxRequests) {
+      return res.status(429).json({ success: false, error: 'ძალიან ბევრი მოთხოვნაა, სცადეთ მოგვიანებით' });
+    }
+    next();
+  };
+}
+
+// ადმინის ბრუტფორს-დაცვა (5 შეცდომა -> 15 წუთი ბლოკი)
+const adminFailures = new Map();
+function isAdminBlocked(ip) {
+  const entry = adminFailures.get(ip);
+  if (!entry) return false;
+  if (Date.now() > entry.blockedUntil) {
+    if (entry.blockedUntil > 0) adminFailures.delete(ip);
+    return false;
+  }
+  return entry.blockedUntil > 0;
+}
+function recordAdminFailure(ip) {
+  const entry = adminFailures.get(ip) || { count: 0, blockedUntil: 0 };
+  entry.count += 1;
+  if (entry.count >= 5) {
+    entry.blockedUntil = Date.now() + 15 * 60 * 1000;
+  }
+  adminFailures.set(ip, entry);
+}
+function clearAdminFailures(ip) {
+  adminFailures.delete(ip);
+}
+
+const aidLimiter      = createRateLimiter(15, 60 * 1000);      // 15/წუთში
+const registerLimiter = createRateLimiter(5, 5 * 60 * 1000);   // 5/5 წუთში
+const statusLimiter   = createRateLimiter(30, 60 * 1000);      // 30/წუთში
 
 // ============================================
 // DATABASE
@@ -37,6 +100,13 @@ const allowedOrigins = [
   process.env.FRONTEND_URL
 ].filter(Boolean);
 
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
@@ -48,7 +118,7 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
 app.use((req, _res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
   next();
@@ -70,7 +140,7 @@ function calculateRewards(type, amountGEL) {
 }
 
 // ============================================
-// DB INIT
+// DB INIT + AUTO CLEANUP
 // ============================================
 async function ensureDonationsTable() {
   try {
@@ -97,6 +167,15 @@ async function ensureDonationsTable() {
 
 ensureDonationsTable();
 
+// 24 საათზე ძველი გადაუხდელი შეკვეთების ავტომატური გაწმენდა
+setInterval(async () => {
+  try {
+    await pool.execute(
+      "DELETE FROM donations WHERE status = 'unpaid' AND created_at < DATE_SUB(NOW(), INTERVAL 24 HOUR)"
+    );
+  } catch (_) {}
+}, 60 * 60 * 1000).unref();
+
 // ============================================
 // ENDPOINTS
 // ============================================
@@ -104,19 +183,16 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-app.post('/api/check-aid', async (req, res) => {
+app.post('/api/check-aid', aidLimiter, async (req, res) => {
   try {
     const { aid } = req.body;
-    if (!aid || isNaN(aid))
-      return res.status(400).json({ success: false, error: 'Invalid AID format' });
+    if (!aid || !/^\d{6}$/.test(String(aid)))
+      return res.status(400).json({ success: false, error: 'AID უნდა იყოს 6-ნიშნა რიცხვი' });
 
-    const aidNumber = parseInt(aid);
-    if (aidNumber < 100000 || aidNumber > 999999)
-      return res.status(400).json({ success: false, error: 'AID must be between 100000-999999' });
-
+    const aidNumber = parseInt(aid, 10);
     const [rows] = await pool.execute('SELECT AID, username FROM users WHERE AID = ?', [aidNumber]);
     if (rows.length === 0)
-      return res.status(404).json({ success: false, error: 'AID not found in database' });
+      return res.status(404).json({ success: false, error: 'AID ვერ მოიძებნა ბაზაში' });
 
     res.json({ success: true, aid: rows[0].AID, username: rows[0].username });
   } catch (err) {
@@ -125,8 +201,8 @@ app.post('/api/check-aid', async (req, res) => {
   }
 });
 
-// ── Register UNPAID donation & return unique PG-XXXX code ─────
-app.post('/api/register-pending', async (req, res) => {
+// ── Register UNPAID donation & return unique PG-XXXXXX code ───
+app.post('/api/register-pending', registerLimiter, async (req, res) => {
   try {
     const { aid, type, amountGEL } = req.body;
     if (!aid || !type || !amountGEL)
@@ -136,16 +212,27 @@ app.post('/api/register-pending', async (req, res) => {
 
     const minGel = type === 'coins' ? 3 : 5;
     const gelAmount = parseInt(amountGEL, 10);
-    if (isNaN(gelAmount) || gelAmount < minGel || gelAmount > 5000)
-      return res.status(400).json({ success: false, error: `მინიმალური თანხა არის ${minGel} ₾` });
+    if (isNaN(gelAmount) || gelAmount < minGel || gelAmount > 5000 || String(gelAmount) !== String(amountGEL).trim())
+      return res.status(400).json({ success: false, error: `თანხა უნდა იყოს ${minGel}-დან 5000 ₾-მდე მთელი რიცხვი` });
 
-    const aidNumber = parseInt(aid);
+    if (!/^\d{6}$/.test(String(aid)))
+      return res.status(400).json({ success: false, error: 'Invalid AID' });
+
+    const aidNumber = parseInt(aid, 10);
     const [accounts] = await pool.execute('SELECT AID, username FROM users WHERE AID = ?', [aidNumber]);
     if (accounts.length === 0)
       return res.status(404).json({ success: false, error: 'AID not found' });
 
+    // ერთ AID-ზე მაქს. 3 აქტიური გადაუხდელი შეკვეთა
+    const [pendingCount] = await pool.execute(
+      "SELECT COUNT(*) AS cnt FROM donations WHERE aid = ? AND status = 'unpaid'",
+      [aidNumber]
+    );
+    if (pendingCount[0].cnt >= 3)
+      return res.status(429).json({ success: false, error: 'უკვე გაქვთ 3 დაუდასტურებელი შეკვეთა. დაელოდეთ ადმინს.' });
+
     const rewards = calculateRewards(type, gelAmount);
-    const code = `PG-${crypto.randomInt(1000, 9999)}`;
+    const code = `PG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     await pool.execute(
       `INSERT INTO donations (aid, type, amount_gel, coins_reward, money_reward, order_id, processed, status)
@@ -162,10 +249,10 @@ app.post('/api/register-pending', async (req, res) => {
 });
 
 // ── Frontend: check order status ──────────────────────────────
-app.get('/api/order-status', async (req, res) => {
+app.get('/api/order-status', statusLimiter, async (req, res) => {
   try {
     const code = String(req.query.code || '').trim().toUpperCase();
-    if (!/^PG-\d{4}$/.test(code))
+    if (!/^PG-[A-Z0-9]{4,8}$/.test(code))
       return res.status(400).json({ status: 'invalid' });
 
     const [rows] = await pool.execute(
@@ -180,12 +267,27 @@ app.get('/api/order-status', async (req, res) => {
   }
 });
 
-// ── Admin: list unpaid donations (with PG-XXXX order_id) ──────
+// ── Admin auth helper ─────────────────────────────────────────
+function verifyAdmin(req, res) {
+  const ip = req.ip || 'unknown';
+  if (isAdminBlocked(ip)) {
+    res.status(429).json({ success: false, error: 'Too many failed attempts. Try again in 15 minutes.' });
+    return false;
+  }
+  const { token } = req.body;
+  if (!token || !process.env.ADMIN_TOKEN || !safeEqual(String(token), process.env.ADMIN_TOKEN)) {
+    recordAdminFailure(ip);
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return false;
+  }
+  clearAdminFailures(ip);
+  return true;
+}
+
+// ── Admin: list unpaid donations ──────────────────────────────
 app.post('/api/admin/unpaid', async (req, res) => {
   try {
-    const { token } = req.body;
-    if (!token || token !== process.env.ADMIN_TOKEN)
-      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    if (!verifyAdmin(req, res)) return;
 
     const [donations] = await pool.execute(
       `SELECT d.id, d.aid, u.username, d.order_id, d.type, d.amount_gel, d.coins_reward, d.money_reward, d.created_at
@@ -205,17 +307,18 @@ app.post('/api/admin/unpaid', async (req, res) => {
 // ── Admin: confirm payment → unpaid becomes paid ──────────────
 app.post('/api/admin/confirm-payment', async (req, res) => {
   try {
-    const { token, donationId } = req.body;
-    if (!token || token !== process.env.ADMIN_TOKEN)
-      return res.status(401).json({ success: false, error: 'Unauthorized' });
-    if (!donationId)
-      return res.status(400).json({ success: false, error: 'Missing donationId' });
+    if (!verifyAdmin(req, res)) return;
+    const donationId = parseInt(req.body.donationId, 10);
+    if (!donationId || isNaN(donationId))
+      return res.status(400).json({ success: false, error: 'Invalid donationId' });
 
-    const [rows] = await pool.execute("SELECT id FROM donations WHERE id = ? AND status = 'unpaid'", [donationId]);
-    if (rows.length === 0)
+    const [result] = await pool.execute(
+      "UPDATE donations SET status = 'paid' WHERE id = ? AND status = 'unpaid'",
+      [donationId]
+    );
+    if (result.affectedRows === 0)
       return res.status(404).json({ success: false, error: 'Not found or already confirmed' });
 
-    await pool.execute("UPDATE donations SET status = 'paid' WHERE id = ?", [donationId]);
     console.log('✅ Admin confirmed #', donationId);
     res.json({ success: true });
   } catch (err) {
@@ -226,9 +329,10 @@ app.post('/api/admin/confirm-payment', async (req, res) => {
 // ── Admin: reject unpaid donation ─────────────────────────────
 app.post('/api/admin/reject-payment', async (req, res) => {
   try {
-    const { token, donationId } = req.body;
-    if (!token || token !== process.env.ADMIN_TOKEN)
-      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    if (!verifyAdmin(req, res)) return;
+    const donationId = parseInt(req.body.donationId, 10);
+    if (!donationId || isNaN(donationId))
+      return res.status(400).json({ success: false, error: 'Invalid donationId' });
 
     await pool.execute("DELETE FROM donations WHERE id = ? AND status = 'unpaid'", [donationId]);
     res.json({ success: true });
@@ -241,7 +345,7 @@ app.post('/api/admin/reject-payment', async (req, res) => {
 app.post('/api/mta/pending', async (req, res) => {
   try {
     const { token } = req.body;
-    if (!token || token !== process.env.MTA_TOKEN)
+    if (!token || !process.env.MTA_TOKEN || !safeEqual(String(token), process.env.MTA_TOKEN))
       return res.status(401).json({ success: false, error: 'Unauthorized' });
 
     const [donations] = await pool.execute(
@@ -255,49 +359,52 @@ app.post('/api/mta/pending', async (req, res) => {
   }
 });
 
-// ── MTA: Mark as processed (ატომური, დუბლირების გარეშე) ────────
+// ── MTA: Mark as processed (ტრანზაქციით, 0% დუბლირება) ────────
 app.post('/api/mta/mark-done', async (req, res) => {
+  const { token, donationId } = req.body;
+  if (!token || !process.env.MTA_TOKEN || !safeEqual(String(token), process.env.MTA_TOKEN))
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+
+  const id = parseInt(donationId, 10);
+  if (!id || isNaN(id))
+    return res.status(400).json({ success: false, error: 'Invalid donationId' });
+
+  const conn = await pool.getConnection();
   try {
-    const { token, donationId } = req.body;
-    if (!token || token !== process.env.MTA_TOKEN)
-      return res.status(401).json({ success: false, error: 'Unauthorized' });
-    if (!donationId)
-      return res.status(400).json({ success: false, error: 'Missing donationId' });
+    await conn.beginTransaction();
 
-    const [donations] = await pool.execute(
-      "SELECT aid, coins_reward, money_reward FROM donations WHERE id = ? AND processed = FALSE AND status = 'paid'",
-      [donationId]
+    const [rows] = await conn.execute(
+      "SELECT aid, coins_reward, money_reward FROM donations WHERE id = ? AND processed = FALSE AND status = 'paid' FOR UPDATE",
+      [id]
     );
-    if (donations.length === 0)
+    if (rows.length === 0) {
+      await conn.rollback();
       return res.status(404).json({ success: false, error: 'Not found or already processed' });
-
-    // 1) ჯერ მონიშნე processed = TRUE ატომურად
-    const [upd] = await pool.execute(
-      'UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ? AND processed = FALSE',
-      [donationId]
-    );
-    if (upd.affectedRows === 0)
-      return res.status(404).json({ success: false, error: 'Already processed' });
-
-    // 2) შემდეგ განაახლე users (COALESCE-ით, რომ NULL-ზე არ ჩაიჭრას)
-    const d = donations[0];
-    try {
-      await pool.execute(
-        'UPDATE users SET coins = COALESCE(coins, 0) + ?, money = COALESCE(money, 0) + ? WHERE AID = ?',
-        [d.coins_reward, d.money_reward, d.aid]
-      );
-    } catch (userErr) {
-      console.error('⚠️ Users table update warning:', userErr.message);
     }
 
-    console.log('✅ Processed by MTA:', { donationId, aid: d.aid });
+    await conn.execute(
+      'UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ?',
+      [id]
+    );
+
+    const d = rows[0];
+    await conn.execute(
+      'UPDATE users SET coins = COALESCE(coins, 0) + ?, money = COALESCE(money, 0) + ? WHERE AID = ?',
+      [d.coins_reward, d.money_reward, d.aid]
+    );
+
+    await conn.commit();
+    console.log('✅ Processed by MTA:', { donationId: id, aid: d.aid });
     res.json({ success: true });
   } catch (err) {
+    await conn.rollback();
     console.error('Mark done error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
+  } finally {
+    conn.release();
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`✅ MTA Donation Server (BOG IBAN + Admin) running on port ${PORT}`);
+  console.log(`✅ MTA Donation Server (Hardened) running on port ${PORT}`);
 });
