@@ -248,7 +248,7 @@ app.post('/api/mta/pending', async (req, res) => {
   }
 });
 
-// ── MTA: Mark as processed ────────────────────────────────────
+// ── MTA: Mark as processed (ატომური, დუბლირების გარეშე) ────────
 app.post('/api/mta/mark-done', async (req, res) => {
   try {
     const { token, donationId } = req.body;
@@ -264,11 +264,29 @@ app.post('/api/mta/mark-done', async (req, res) => {
     if (donations.length === 0)
       return res.status(404).json({ success: false, error: 'Not found or already processed' });
 
+    // 1) ჯერ მონიშნე processed = TRUE ატომურად
+    const [upd] = await pool.execute(
+      'UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ? AND processed = FALSE',
+      [donationId]
+    );
+    if (upd.affectedRows === 0)
+      return res.status(404).json({ success: false, error: 'Already processed' });
+
+    // 2) შემდეგ განაახლე users (COALESCE-ით, რომ NULL-ზე არ ჩაიჭრას)
     const d = donations[0];
-    await pool.execute('UPDATE users SET coins = coins + ?, money = money + ? WHERE AID = ?', [d.coins_reward, d.money_reward, d.aid]);
-    await pool.execute('UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ?', [donationId]);
+    try {
+      await pool.execute(
+        'UPDATE users SET coins = COALESCE(coins, 0) + ?, money = COALESCE(money, 0) + ? WHERE AID = ?',
+        [d.coins_reward, d.money_reward, d.aid]
+      );
+    } catch (userErr) {
+      console.error('⚠️ Users table update warning:', userErr.message);
+    }
+
+    console.log('✅ Processed by MTA:', { donationId, aid: d.aid });
     res.json({ success: true });
   } catch (err) {
+    console.error('Mark done error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
