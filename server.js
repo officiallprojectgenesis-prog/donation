@@ -134,9 +134,10 @@ app.post('/api/register-pending', async (req, res) => {
     if (type !== 'coins' && type !== 'money')
       return res.status(400).json({ success: false, error: 'type must be coins or money' });
 
+    const minGel = type === 'coins' ? 3 : 5;
     const gelAmount = parseInt(amountGEL, 10);
-    if (isNaN(gelAmount) || gelAmount < 1 || gelAmount > 5000)
-      return res.status(400).json({ success: false, error: 'amountGEL must be between 1 and 5000' });
+    if (isNaN(gelAmount) || gelAmount < minGel || gelAmount > 5000)
+      return res.status(400).json({ success: false, error: `მინიმალური თანხა არის ${minGel} ₾` });
 
     const aidNumber = parseInt(aid);
     const [accounts] = await pool.execute('SELECT AID, username FROM users WHERE AID = ?', [aidNumber]);
