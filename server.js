@@ -3,14 +3,13 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const mysql = require('mysql2/promise');
-const { ImapFlow } = require('imapflow');
-const { simpleParser } = require('mailparser');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-const COIN_RATE    = parseFloat(process.env.COIN_RATE)  || 1;
-const MONEY_RATE   = parseFloat(process.env.MONEY_RATE) || 1_000_000;
+const COIN_RATE       = parseFloat(process.env.COIN_RATE)  || 1;
+const MONEY_RATE      = parseFloat(process.env.MONEY_RATE) || 1_000_000;
+const GEL_USD_RATE    = parseFloat(process.env.GEL_USD_RATE) || 2.7;
 const ALLOWED_AMOUNTS = [5, 10, 20, 50, 100];
 
 // ============================================
@@ -47,7 +46,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-webhook-secret']
+  allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
 app.use(express.json());
@@ -65,86 +64,16 @@ function calculateRewards(type, amountGEL) {
   throw new Error('Invalid type');
 }
 
-async function tryConfirmFromText(text) {
-  const codeMatch = text.match(/PG-\d{4}/i);
-  const amountMatch = text.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:GEL|ლ|₾)/i);
-  if (!codeMatch || !amountMatch) return false;
-
-  const code = codeMatch[0].toUpperCase();
-  const paidAmount = parseFloat(amountMatch[1].replace(',', '.'));
-
-  const [result] = await pool.execute(
-    `UPDATE donations
-     SET status = 'paid'
-     WHERE order_id = ? AND status = 'unpaid' AND amount_gel <= ?
-     LIMIT 1`,
-    [code, paidAmount]
-  );
-
-  if (result.affectedRows > 0) {
-    console.log('✅ Auto-confirmed bank payment:', { code, paidAmount });
-    return true;
-  }
-  return false;
+function sortObjectKeys(obj) {
+  return Object.keys(obj).sort().reduce((acc, key) => {
+    const val = obj[key];
+    acc[key] = val && typeof val === 'object' && !Array.isArray(val) ? sortObjectKeys(val) : val;
+    return acc;
+  }, {});
 }
 
 // ============================================
-// GMAIL IMAP AUTO-READER (24/7)
-// ============================================
-let isCheckingGmail = false;
-const ALLOWED_BANK_DOMAINS = (process.env.BANK_SENDER_DOMAINS || 'bog.ge,tbcbank.ge')
-  .split(',')
-  .map(d => d.trim().toLowerCase())
-  .filter(Boolean);
-
-async function checkGmailPayments() {
-  if (isCheckingGmail) return;
-  if (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD) return;
-
-  isCheckingGmail = true;
-  const client = new ImapFlow({
-    host: 'imap.gmail.com',
-    port: 993,
-    secure: true,
-    auth: {
-      user: process.env.GMAIL_USER,
-      pass: process.env.GMAIL_APP_PASSWORD
-    },
-    logger: false
-  });
-
-  try {
-    await client.connect();
-    const lock = await client.getMailboxLock('INBOX');
-    try {
-      const uids = await client.search({ seen: false });
-      if (uids.length > 0) {
-        for await (const msg of client.fetch(uids, { source: true, uid: true })) {
-          const parsed = await simpleParser(msg.source);
-          const fromAddr = (parsed.from?.value?.[0]?.address || '').toLowerCase();
-          const isTrustedBank = ALLOWED_BANK_DOMAINS.some(domain => fromAddr.endsWith(`@${domain}`) || fromAddr.endsWith(`.${domain}`));
-
-          if (isTrustedBank) {
-            const content = `${parsed.subject || ''}\n${parsed.text || ''}`;
-            await tryConfirmFromText(content);
-          }
-
-          await client.messageFlagsAdd({ uid: msg.uid }, ['\\Seen'], { uid: true });
-        }
-      }
-    } finally {
-      lock.release();
-    }
-    await client.logout();
-  } catch (err) {
-    console.error('⚠️ Gmail check error:', err.message);
-  } finally {
-    isCheckingGmail = false;
-  }
-}
-
-// ============================================
-// DB INIT — Create donations table
+// DB INIT
 // ============================================
 async function ensureDonationsTable() {
   try {
@@ -174,12 +103,10 @@ ensureDonationsTable();
 // ============================================
 // ENDPOINTS
 // ============================================
-
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// ── Check AID ──────────────────────────────────────────────────
 app.post('/api/check-aid', async (req, res) => {
   try {
     const { aid } = req.body;
@@ -190,9 +117,7 @@ app.post('/api/check-aid', async (req, res) => {
     if (aidNumber < 100000 || aidNumber > 999999)
       return res.status(400).json({ success: false, error: 'AID must be between 100000-999999' });
 
-    const [rows] = await pool.execute(
-      'SELECT AID, username FROM users WHERE AID = ?', [aidNumber]
-    );
+    const [rows] = await pool.execute('SELECT AID, username FROM users WHERE AID = ?', [aidNumber]);
     if (rows.length === 0)
       return res.status(404).json({ success: false, error: 'AID not found in database' });
 
@@ -203,14 +128,12 @@ app.post('/api/check-aid', async (req, res) => {
   }
 });
 
-// ── Register UNPAID donation & return unique PG-XXXX code ─────
+// ── Create NOWPayments Invoice & register pending ─────────────
 app.post('/api/register-pending', async (req, res) => {
   try {
     const { aid, type, amountGEL } = req.body;
-
     if (!aid || !type || !amountGEL)
       return res.status(400).json({ success: false, error: 'Missing fields' });
-
     if (type !== 'coins' && type !== 'money')
       return res.status(400).json({ success: false, error: 'type must be coins or money' });
 
@@ -223,20 +146,77 @@ app.post('/api/register-pending', async (req, res) => {
     if (accounts.length === 0)
       return res.status(404).json({ success: false, error: 'AID not found' });
 
-    const rewards = calculateRewards(type, gelAmount);
-    const code = `PG-${crypto.randomInt(1000, 9999)}`;
+    if (!process.env.NOWPAYMENTS_API_KEY)
+      return res.status(500).json({ success: false, error: 'NOWPAYMENTS_API_KEY not configured' });
 
+    const code = `PG-${crypto.randomInt(1000, 9999)}`;
+    const priceUSD = Number((gelAmount / GEL_USD_RATE).toFixed(2));
+
+    const npRes = await fetch('https://api.nowpayments.io/v1/invoice', {
+      method: 'POST',
+      headers: {
+        'x-api-key': process.env.NOWPAYMENTS_API_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        price_amount: priceUSD,
+        price_currency: 'usd',
+        order_id: code,
+        order_description: `Project Genesis - AID ${aidNumber} (${type})`,
+        ipn_callback_url: 'https://donation-i907.onrender.com/api/nowpayments-ipn'
+      })
+    });
+
+    const npData = await npRes.json();
+    if (!npRes.ok || !npData.invoice_url) {
+      console.error('NOWPayments error:', npData);
+      return res.status(502).json({ success: false, error: 'Failed to create crypto invoice' });
+    }
+
+    const rewards = calculateRewards(type, gelAmount);
     await pool.execute(
       `INSERT INTO donations (aid, type, amount_gel, coins_reward, money_reward, order_id, processed, status)
        VALUES (?, ?, ?, ?, ?, ?, FALSE, 'unpaid')`,
       [aidNumber, type, gelAmount, rewards.coins, rewards.money, code]
     );
 
-    console.log('📝 Unpaid registered:', { aid: aidNumber, username: accounts[0].username, type, gelAmount, code });
-    res.json({ success: true, code, rewards });
+    console.log('📝 NOWPayments invoice created:', { aid: aidNumber, code, gelAmount, priceUSD });
+    res.json({ success: true, code, invoiceUrl: npData.invoice_url, rewards });
   } catch (err) {
     console.error('Register pending error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// ── NOWPayments IPN Webhook (HMAC-SHA512 verified) ────────────
+app.post('/api/nowpayments-ipn', async (req, res) => {
+  try {
+    const sig = req.headers['x-nowpayments-sig'];
+    const ipnSecret = process.env.NOWPAYMENTS_IPN_SECRET;
+    if (!sig || !ipnSecret) return res.status(401).send('Unauthorized');
+
+    const sorted = JSON.stringify(sortObjectKeys(req.body));
+    const expectedSig = crypto.createHmac('sha512', ipnSecret).update(sorted).digest('hex');
+    if (sig !== expectedSig) {
+      console.warn('⚠️ Invalid NOWPayments IPN signature');
+      return res.status(401).send('Invalid signature');
+    }
+
+    const { order_id, payment_status } = req.body;
+    if (payment_status === 'finished' || payment_status === 'confirmed') {
+      const [result] = await pool.execute(
+        `UPDATE donations SET status = 'paid' WHERE order_id = ? AND status = 'unpaid' LIMIT 1`,
+        [order_id]
+      );
+      if (result.affectedRows > 0) {
+        console.log('✅ NOWPayments confirmed:', { order_id, payment_status });
+      }
+    }
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('IPN error:', err);
+    res.status(500).send('Server error');
   }
 });
 
@@ -248,128 +228,81 @@ app.get('/api/order-status', async (req, res) => {
       return res.status(400).json({ status: 'invalid' });
 
     const [rows] = await pool.execute(
-      'SELECT status FROM donations WHERE order_id = ? ORDER BY id DESC LIMIT 1',
-      [code]
+      'SELECT status FROM donations WHERE order_id = ? ORDER BY id DESC LIMIT 1', [code]
     );
     if (rows.length === 0)
       return res.status(404).json({ status: 'not_found' });
 
     res.json({ status: rows[0].status });
   } catch (err) {
-    console.error('Order status error:', err);
     res.status(500).json({ status: 'error' });
   }
 });
 
-// ── Optional Webhook (SMS/External) ───────────────────────────
-app.post('/api/bank-webhook', async (req, res) => {
-  try {
-    const secret = req.headers['x-webhook-secret'];
-    if (!process.env.BANK_WEBHOOK_SECRET || secret !== process.env.BANK_WEBHOOK_SECRET) {
-      return res.status(401).json({ success: false, error: 'Unauthorized' });
-    }
-    const matched = await tryConfirmFromText(String(req.body.text || ''));
-    res.json({ success: true, matched });
-  } catch (err) {
-    console.error('Bank webhook error:', err);
-    res.status(500).json({ success: false, error: 'Database error' });
-  }
-});
-
-// ── Admin: list unpaid donations ──────────────────────────────
+// ── Admin & MTA endpoints (უცვლელი) ──────────────────────────
 app.post('/api/admin/unpaid', async (req, res) => {
   try {
     const { token } = req.body;
     if (!token || token !== process.env.ADMIN_TOKEN)
       return res.status(401).json({ success: false, error: 'Unauthorized' });
-
     const [donations] = await pool.execute(
       `SELECT d.id, d.aid, u.username, d.type, d.amount_gel, d.coins_reward, d.money_reward, d.created_at
-       FROM donations d
-       LEFT JOIN users u ON d.aid = u.AID
-       WHERE d.status = 'unpaid' AND d.processed = FALSE
-       ORDER BY d.created_at DESC LIMIT 100`
+       FROM donations d LEFT JOIN users u ON d.aid = u.AID
+       WHERE d.status = 'unpaid' AND d.processed = FALSE ORDER BY d.created_at DESC LIMIT 100`
     );
-
     res.json({ success: true, donations });
   } catch (err) {
-    console.error('Admin unpaid error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
-// ── Admin: confirm payment → unpaid becomes paid ──────────────
 app.post('/api/admin/confirm-payment', async (req, res) => {
   try {
     const { token, donationId } = req.body;
     if (!token || token !== process.env.ADMIN_TOKEN)
       return res.status(401).json({ success: false, error: 'Unauthorized' });
-
-    if (!donationId)
-      return res.status(400).json({ success: false, error: 'Missing donationId' });
-
-    const [rows] = await pool.execute(
-      "SELECT id FROM donations WHERE id = ? AND status = 'unpaid'", [donationId]
-    );
+    const [rows] = await pool.execute("SELECT id FROM donations WHERE id = ? AND status = 'unpaid'", [donationId]);
     if (rows.length === 0)
       return res.status(404).json({ success: false, error: 'Not found or already confirmed' });
-
     await pool.execute("UPDATE donations SET status = 'paid' WHERE id = ?", [donationId]);
-
-    console.log('✅ Admin confirmed #', donationId);
     res.json({ success: true });
   } catch (err) {
-    console.error('Admin confirm error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
-// ── Admin: reject unpaid donation ─────────────────────────────
 app.post('/api/admin/reject-payment', async (req, res) => {
   try {
     const { token, donationId } = req.body;
     if (!token || token !== process.env.ADMIN_TOKEN)
       return res.status(401).json({ success: false, error: 'Unauthorized' });
-
     await pool.execute("DELETE FROM donations WHERE id = ? AND status = 'unpaid'", [donationId]);
-
-    console.log('🗑️ Admin rejected #', donationId);
     res.json({ success: true });
   } catch (err) {
-    console.error('Admin reject error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
-// ── MTA: Get pending (მხოლოდ paid status) ─────────────────────
 app.post('/api/mta/pending', async (req, res) => {
   try {
     const { token } = req.body;
     if (!token || token !== process.env.MTA_TOKEN)
       return res.status(401).json({ success: false, error: 'Unauthorized' });
-
     const [donations] = await pool.execute(
       `SELECT id, aid, type, coins_reward, money_reward, created_at
-       FROM donations
-       WHERE processed = FALSE AND status = 'paid'
-       ORDER BY created_at ASC LIMIT 50`
+       FROM donations WHERE processed = FALSE AND status = 'paid' ORDER BY created_at ASC LIMIT 50`
     );
-
-    console.log(`📋 MTA requested pending: ${donations.length} found`);
     res.json({ success: true, donations, count: donations.length });
   } catch (err) {
-    console.error('Get pending error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
-// ── MTA: Mark as processed ────────────────────────────────────
 app.post('/api/mta/mark-done', async (req, res) => {
   try {
     const { token, donationId } = req.body;
     if (!token || token !== process.env.MTA_TOKEN)
       return res.status(401).json({ success: false, error: 'Unauthorized' });
-
     if (!donationId)
       return res.status(400).json({ success: false, error: 'Missing donationId' });
 
@@ -381,36 +314,14 @@ app.post('/api/mta/mark-done', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Not found or already processed' });
 
     const d = donations[0];
-    await pool.execute(
-      'UPDATE users SET coins = coins + ?, money = money + ? WHERE AID = ?',
-      [d.coins_reward, d.money_reward, d.aid]
-    );
-    await pool.execute(
-      'UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ?', [donationId]
-    );
-
-    console.log('✅ Processed by MTA:', { donationId, aid: d.aid });
+    await pool.execute('UPDATE users SET coins = coins + ?, money = money + ? WHERE AID = ?', [d.coins_reward, d.money_reward, d.aid]);
+    await pool.execute('UPDATE donations SET processed = TRUE, processed_at = NOW() WHERE id = ?', [donationId]);
     res.json({ success: true });
   } catch (err) {
-    console.error('Mark done error:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
-// ============================================
-// START
-// ============================================
 app.listen(PORT, () => {
-  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('✅ MTA Donation Server (Gmail Auto)');
-  console.log(`📡 Port: ${PORT}`);
-  console.log(`💰 1 GEL = ${COIN_RATE} Coin | ${MONEY_RATE.toLocaleString()} Money`);
-  console.log(`📦 Allowed: ${ALLOWED_AMOUNTS.join(', ')} GEL`);
-  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-
-  if (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD) {
-    console.log('📧 Gmail IMAP auto-reader active (every 15s)');
-    checkGmailPayments();
-    setInterval(checkGmailPayments, 15000);
-  }
+  console.log(`✅ MTA Donation Server (NOWPayments) running on port ${PORT}`);
 });
