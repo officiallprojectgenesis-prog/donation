@@ -58,8 +58,14 @@ app.use((req, _res, next) => {
 // HELPERS
 // ============================================
 function calculateRewards(type, amountGEL) {
-  if (type === 'coins') return { coins: Math.floor(amountGEL * COIN_RATE), money: 0 };
-  if (type === 'money') return { coins: 0, money: Math.floor(amountGEL * MONEY_RATE) };
+  let bonusRate = 0;
+  if (amountGEL >= 100) bonusRate = 0.2;
+  else if (amountGEL >= 50) bonusRate = 0.14;
+  else if (amountGEL >= 20) bonusRate = 0.1;
+
+  const effective = amountGEL + Math.floor(amountGEL * bonusRate);
+  if (type === 'coins') return { coins: Math.floor(effective * COIN_RATE), money: 0 };
+  if (type === 'money') return { coins: 0, money: Math.floor(effective * MONEY_RATE) };
   throw new Error('Invalid type');
 }
 
@@ -128,9 +134,9 @@ app.post('/api/register-pending', async (req, res) => {
     if (type !== 'coins' && type !== 'money')
       return res.status(400).json({ success: false, error: 'type must be coins or money' });
 
-    const gelAmount = parseFloat(amountGEL);
-    if (!ALLOWED_AMOUNTS.includes(gelAmount))
-      return res.status(400).json({ success: false, error: `amountGEL must be one of: ${ALLOWED_AMOUNTS.join(', ')}` });
+    const gelAmount = parseInt(amountGEL, 10);
+    if (isNaN(gelAmount) || gelAmount < 1 || gelAmount > 5000)
+      return res.status(400).json({ success: false, error: 'amountGEL must be between 1 and 5000' });
 
     const aidNumber = parseInt(aid);
     const [accounts] = await pool.execute('SELECT AID, username FROM users WHERE AID = ?', [aidNumber]);
