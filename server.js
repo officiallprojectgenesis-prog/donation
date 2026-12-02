@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const mysql = require('mysql2/promise');
+const dgram = require('dgram');
 
 const app = express();
 app.set('trust proxy', 1); // Render proxy-სთვის რეალური IP-ის ამოსაცნობად
@@ -200,6 +201,53 @@ app.post('/api/check-aid', aidLimiter, async (req, res) => {
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
+
+
+let statusCache = { data: { online: false, players: 0, maxPlayers: 0 }, ts: 0 };
+
+function queryMtaServer(host = 'projectgenesis.duckdns.org', gamePort = 22003, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.close(); } catch (_) {}
+      resolve(res);
+    };
+    const timer = setTimeout(() => finish({ online: false, players: 0, maxPlayers: 0 }), timeoutMs);
+    socket.on('error', () => finish({ online: false, players: 0, maxPlayers: 0 }));
+    socket.on('message', (msg) => {
+      if (msg.length < 6 || msg.subarray(0, 4).toString('ascii') !== 'EYE1') {
+        return finish({ online: false, players: 0, maxPlayers: 0 });
+      }
+      let offset = 4;
+      const fields = [];
+      while (offset < msg.length && fields.length < 9) {
+        const len = msg[offset++];
+        if (len === 0 || offset + len - 1 > msg.length) break;
+        fields.push(msg.subarray(offset, offset + len - 1).toString('utf8'));
+        offset += len - 1;
+      }
+      finish({
+        online: true,
+        players: parseInt(fields[7] ?? '0', 10) || 0,
+        maxPlayers: parseInt(fields[8] ?? '0', 10) || 0
+      });
+    });
+    socket.send(Buffer.from('s', 'ascii'), Number(gamePort) + 123, host);
+  });
+}
+
+app.get('/api/server-status', async (_req, res) => {
+  const now = Date.now();
+  if (now - statusCache.ts > 15000) {
+    statusCache = { data: await queryMtaServer(), ts: now };
+  }
+  res.json(statusCache.data);
+});
+
 
 // ── Register UNPAID donation & return unique PG-XXXXXX code ───
 app.post('/api/register-pending', registerLimiter, async (req, res) => {
